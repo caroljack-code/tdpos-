@@ -22,6 +22,7 @@ except Exception:
     requests = None
 
 IS_SERVERLESS = bool(os.environ.get('VERCEL') or os.environ.get('AWS_LAMBDA_FUNCTION_NAME'))
+print(f"--- SERVER MODE: {'SERVERLESS' if IS_SERVERLESS else 'LOCAL'} ---")
 CLOUDINARY_DB_PUBLIC_ID = "pimut_pos/data/pos_db.db"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 FRONTEND_DIR = os.path.join(BASE_DIR, '..')
@@ -261,11 +262,19 @@ def get_db_connection():
         except Exception:
             pass
     db_to_use = DB_NAME
-    # If we are local (not serverless) and backend/pos.db doesn't exist but pos.db in root does, use root one
-    if not IS_SERVERLESS and not os.path.exists(db_to_use):
-        root_db = os.path.join(FRONTEND_DIR, 'pos.db')
-        if os.path.exists(root_db):
+    
+    # Consistent local DB selection: prefer backend/pos.db if it exists, otherwise root pos.db
+    # This prevents flip-flopping if backend/pos.db is created but empty
+    if not IS_SERVERLESS:
+        backend_db = os.path.join(BASE_DIR, "pos.db")
+        root_db = os.path.join(FRONTEND_DIR, "pos.db")
+        
+        if os.path.exists(backend_db):
+            db_to_use = backend_db
+        elif os.path.exists(root_db):
             db_to_use = root_db
+        else:
+            db_to_use = backend_db # Default to backend if neither exists
 
     conn = sqlite3.connect(db_to_use, timeout=30)
     conn.row_factory = sqlite3.Row
@@ -280,10 +289,15 @@ def get_db_connection():
 def init_db():
     # Force use of root pos.db if it exists and backend/pos.db doesn't
     db_to_init = DB_NAME
-    if not IS_SERVERLESS and not os.path.exists(db_to_init):
-        root_db = os.path.join(FRONTEND_DIR, 'pos.db')
-        if os.path.exists(root_db):
+    if not IS_SERVERLESS:
+        backend_db = os.path.join(BASE_DIR, "pos.db")
+        root_db = os.path.join(FRONTEND_DIR, "pos.db")
+        if os.path.exists(backend_db):
+            db_to_init = backend_db
+        elif os.path.exists(root_db):
             db_to_init = root_db
+        else:
+            db_to_init = backend_db
 
     conn = sqlite3.connect(db_to_init, timeout=30)
     conn.row_factory = sqlite3.Row
@@ -968,7 +982,7 @@ def add_category():
 def get_products():
     try:
         conn = get_db_connection()
-        products = conn.execute('SELECT * FROM products').fetchall()
+        products = conn.execute('SELECT * FROM products ORDER BY id DESC').fetchall()
         conn.close()
         data = []
         for ix in products:
@@ -976,7 +990,11 @@ def get_products():
             thr = d.get('low_stock_threshold')
             d['low_stock'] = thr is not None and d.get('stock', 0) <= int(thr)
             data.append(d)
-        return jsonify({"message": "success", "data": data})
+        resp = make_response(jsonify({"message": "success", "data": data}))
+        resp.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+        resp.headers['Pragma'] = 'no-cache'
+        resp.headers['Expires'] = '0'
+        return resp
     except Exception as e:
         print(f"Error in get_products: {e}")
         return jsonify({"error": str(e)}), 500
@@ -1009,7 +1027,7 @@ def get_product_by_id(id):
 def get_products_for_pos():
     try:
         conn = get_db_connection()
-        products = conn.execute('SELECT * FROM products').fetchall()
+        products = conn.execute('SELECT * FROM products ORDER BY id DESC').fetchall()
         conn.close()
         data = []
         for ix in products:
@@ -1017,7 +1035,11 @@ def get_products_for_pos():
             thr = d.get('low_stock_threshold')
             d['low_stock'] = thr is not None and d.get('stock', 0) <= int(thr)
             data.append(d)
-        return jsonify({"message": "success", "data": data})
+        resp = make_response(jsonify({"message": "success", "data": data}))
+        resp.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+        resp.headers['Pragma'] = 'no-cache'
+        resp.headers['Expires'] = '0'
+        return resp
     except Exception as e:
         print(f"Error in get_products_for_pos: {e}")
         return jsonify({"error": str(e)}), 500

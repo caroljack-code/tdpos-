@@ -955,11 +955,13 @@ async function fetchProducts() {
     try {
         let response;
         try {
-            response = await apiCall('/api/pos/products');
+            // Added cache-busting timestamp
+            response = await apiCall(`/api/pos/products?_=${Date.now()}`);
         } catch (e) {
             console.warn('Primary products fetch failed, trying fallback...', e);
             try {
-                response = await apiCall('/api/products');
+                // Added cache-busting timestamp
+                response = await apiCall(`/api/products?_=${Date.now()}`);
             } catch (e2) {
                 const cached = _restoreCachedProducts();
                 if (cached && cached.length) {
