@@ -46,7 +46,7 @@
             <!-- POS View -->
             <div id="pos-view" class="view-section active">
                 <header class="top-bar">
-                    <h2>New Sale</h2>
+                    <h2>New Sale <span id="pos-product-count" style="font-size: 0.85rem; font-weight: 400; color: var(--text-secondary); margin-left: 0.5rem;"></span></h2>
                     <div class="user-profile">
                         <span id="user-display-name">Cashier</span>
                         <button id="login-btn" onclick="showLoginModal()" class="secondary-btn" style="padding: 0.4rem 0.8rem; font-size: 0.85rem; border-radius: 6px; display: flex; align-items: center; gap: 0.4rem;">
@@ -65,9 +65,12 @@
                 
                 <div class="pos-layout">
                     <div class="products-section">
-                        <div class="search-bar">
-                            <i class="fa-solid fa-search"></i>
-                            <input type="text" id="product-search" placeholder="Search products...">
+                        <div class="search-bar" style="display:flex; gap:0.5rem;">
+                            <div style="position:relative; flex:1;">
+                                <i class="fa-solid fa-search"></i>
+                                <input type="text" id="product-search" placeholder="Search products...">
+                            </div>
+                            <button onclick="fetchProducts()" class="secondary-btn" title="Sync Products"><i class="fa-solid fa-sync"></i></button>
                         </div>
                         <div class="search-bar">
                             <i class="fa-solid fa-barcode"></i>

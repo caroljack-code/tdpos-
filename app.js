@@ -127,7 +127,7 @@ async function login() {
         try {
             result = await response.json();
         } catch (e2) {
-            const text = await response.text();
+            const text = await response.clone().text();
             result = { message: text || ('HTTP ' + response.status) };
         }
         if (response.ok && result.token) {
@@ -351,9 +351,8 @@ window.setApiBase = async function() {
 function getAllowedTabs(role) {
     if (role === 'cashier') return ['pos'];
     if (role === 'assistant') return ['pos', 'reports'];
-    if (role === 'admin') return ['pos', 'reports', 'inventory', 'users'];
-    // super_admin: no users or inventory
-    return ['pos', 'reports', 'backups'];
+    if (role === 'admin' || role === 'super_admin') return ['pos', 'reports', 'inventory', 'users', 'backups'];
+    return ['pos'];
 }
 
 function setupRoleUI() {
@@ -370,7 +369,12 @@ function setupRoleUI() {
     if (users) users.style.display = allowed.includes('users') ? '' : 'none';
     if (adminPanel) {
         const canUse = (role === 'admin' || role === 'super_admin' || role === 'assistant');
-        adminPanel.style.display = canUse ? 'none' : 'none'; // default collapsed
+        // Hide/show the container of the toggle button based on role
+        const toggleBtn = document.querySelector('button[onclick="toggleAdminPanel()"]');
+        if (toggleBtn) {
+            toggleBtn.parentElement.style.display = canUse ? 'flex' : 'none';
+        }
+        adminPanel.style.display = 'none'; // always start collapsed
     }
     const cashierCard = document.querySelector('#reports-view .report-card:nth-of-type(2)');
     const pmCard = document.querySelector('#reports-view .report-card:nth-of-type(3)');
@@ -1029,10 +1033,28 @@ async function fetchProducts() {
 function renderProducts(productsToRender) {
     productsListEl.innerHTML = '';
     
+    // Update product count in UI
+    const countEl = document.getElementById('pos-product-count');
+    if (countEl) {
+        countEl.textContent = `(${productsToRender.length} products)`;
+    }
+
     // Filter to show only main products (where parent_id is null or 0)
     // Variations will be selectable inside these cards
-    const mainProducts = productsToRender.filter(p => !p.parent_id);
+    const mainProducts = productsToRender.filter(p => !p.parent_id || p.parent_id == 0);
     
+    // If we have no main products but have some variants in the list (e.g. from search),
+    // we should also include their parents to ensure they are visible.
+    if (mainProducts.length === 0 && productsToRender.length > 0) {
+        const parentIds = [...new Set(productsToRender.map(p => p.parent_id).filter(Boolean))];
+        parentIds.forEach(pid => {
+            const parent = products.find(p => p.id == pid);
+            if (parent && !mainProducts.find(m => m.id == parent.id)) {
+                mainProducts.push(parent);
+            }
+        });
+    }
+
     mainProducts.forEach(product => {
         const productVariants = products.filter(v => v.parent_id === product.id);
         const hasVariants = productVariants.length > 0;
@@ -1533,11 +1555,13 @@ async function uploadProductImage(productId, file) {
 // Search Functionality
 if (productSearchInput) {
     productSearchInput.addEventListener('input', (e) => {
-        const searchTerm = e.target.value.toLowerCase();
-        const filteredProducts = products.filter(product => 
-            product.name.toLowerCase().includes(searchTerm) || 
-            product.category.toLowerCase().includes(searchTerm)
-        );
+        const searchTerm = (e.target.value || '').toLowerCase();
+        const filteredProducts = products.filter(product => {
+            const name = (product.name || '').toLowerCase();
+            const cat = (product.category || '').toLowerCase();
+            const barcode = (product.barcode || '').toLowerCase();
+            return name.includes(searchTerm) || cat.includes(searchTerm) || barcode.includes(searchTerm);
+        });
         renderProducts(filteredProducts);
     });
 }

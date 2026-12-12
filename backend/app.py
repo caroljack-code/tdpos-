@@ -260,7 +260,14 @@ def get_db_connection():
             _ensure_db_for_request()
         except Exception:
             pass
-    conn = sqlite3.connect(DB_NAME, timeout=30)
+    db_to_use = DB_NAME
+    # If we are local (not serverless) and backend/pos.db doesn't exist but pos.db in root does, use root one
+    if not IS_SERVERLESS and not os.path.exists(db_to_use):
+        root_db = os.path.join(FRONTEND_DIR, 'pos.db')
+        if os.path.exists(root_db):
+            db_to_use = root_db
+
+    conn = sqlite3.connect(db_to_use, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA journal_mode=WAL")
@@ -271,7 +278,15 @@ def get_db_connection():
     return conn
 
 def init_db():
-    conn = get_db_connection()
+    # Force use of root pos.db if it exists and backend/pos.db doesn't
+    db_to_init = DB_NAME
+    if not IS_SERVERLESS and not os.path.exists(db_to_init):
+        root_db = os.path.join(FRONTEND_DIR, 'pos.db')
+        if os.path.exists(root_db):
+            db_to_init = root_db
+
+    conn = sqlite3.connect(db_to_init, timeout=30)
+    conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
     
     # Create Users table
@@ -563,13 +578,19 @@ def manual_db_sync():
 
 @app.route('/api/db/info', methods=['GET'])
 @token_required
-@role_required_strict(['admin'])
+@role_required_strict(['admin', 'super_admin'])
 def db_info():
+    db_to_use = DB_NAME
+    if not IS_SERVERLESS and not os.path.exists(db_to_use):
+        root_db = os.path.join(FRONTEND_DIR, 'pos.db')
+        if os.path.exists(root_db):
+            db_to_use = root_db
+
     data = {
         'is_serverless': IS_SERVERLESS,
-        'db_path': DB_NAME,
-        'db_exists': os.path.exists(DB_NAME),
-        'db_size': os.path.getsize(DB_NAME) if os.path.exists(DB_NAME) else 0,
+        'db_path': db_to_use,
+        'db_exists': os.path.exists(db_to_use),
+        'db_size': os.path.getsize(db_to_use) if os.path.exists(db_to_use) else 0,
         'local_version': _read_local_version(),
         'cloudinary_url': _cloudinary_db_url(),
         'cloud_public_id': CLOUDINARY_DB_PUBLIC_ID,
@@ -579,9 +600,10 @@ def db_info():
         data['remote'] = _cloudinary_resource_info()
     except Exception as e:
         data['remote_error'] = str(e)
-    if os.path.exists(DB_NAME):
+    if os.path.exists(db_to_use):
         try:
-            conn = get_db_connection()
+            conn = sqlite3.connect(db_to_use)
+            conn.row_factory = sqlite3.Row
             counts = {}
             for t in ['users', 'products', 'sales', 'sale_items', 'categories', 'banks', 'holds']:
                 try:
@@ -615,7 +637,7 @@ def serve_uploads(filename):
 @app.route('/login', methods=['POST'])
 @app.route('/api/login', methods=['POST'])
 def login():
-    auth = request.get_json()
+    auth = request.get_json(silent=True) or {}
     
     if not auth or not auth.get('username') or not auth.get('password'):
         return jsonify({'message': 'Could not verify', 'WWW-Authenticate': 'Basic realm="Login required!"'}), 401
@@ -1032,39 +1054,39 @@ def create_product():
             image_url = cloud_url
     conn = get_db_connection()
     try:
-        cursor = conn.cursor()
-        if min_price is not None:
-            cursor.execute(
-                "INSERT INTO products (name, price, stock, category, barcode, low_stock_threshold, image_url, min_price) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (name, price, stock, category, barcode, low_stock_threshold, image_url, min_price)
-            )
-        else:
-            cursor.execute(
-                "INSERT INTO products (name, price, stock, category, barcode, low_stock_threshold, image_url) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (name, price, stock, category, barcode, low_stock_threshold, image_url)
-            )
-        new_id = cursor.lastrowid
-        conn.commit()
-        if image_url and image_url.startswith('data:'):
-            try:
-                is_vercel = os.environ.get('VERCEL') or os.environ.get('AWS_LAMBDA_FUNCTION_NAME')
-                if not is_vercel:
-                    os.makedirs(PRODUCT_UPLOAD_DIR, exist_ok=True)
-                    import re as _re
-                    import base64 as _base64
-                    m = _re.match(r'data:image/(png|jpeg|jpg|gif|webp);base64,(.*)', image_url, _re.S | _re.I)
-                    if m:
-                        ext = ('jpg' if m.group(1).lower() == 'jpeg' else m.group(1).lower())
-                        fname = f"product_{new_id}_{int(datetime.datetime.utcnow().timestamp())}.{ext}"
-                        path = os.path.join(PRODUCT_UPLOAD_DIR, fname)
-                        with open(path, 'wb') as fh:
-                            fh.write(_base64.b64decode(m.group(2)))
-                        local_url = f"/uploads/products/{fname}"
-                        conn.execute("UPDATE products SET image_url = ? WHERE id = ?", (local_url, new_id))
-                        conn.commit()
-                        image_url = local_url
-            except Exception as e:
-                print(f"[Product Create] Local data URL save failed: {e}")
+        with conn:
+            cursor = conn.cursor()
+            if min_price is not None:
+                cursor.execute(
+                    "INSERT INTO products (name, price, stock, category, barcode, low_stock_threshold, image_url, min_price) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (name, price, stock, category, barcode, low_stock_threshold, image_url, min_price)
+                )
+            else:
+                cursor.execute(
+                    "INSERT INTO products (name, price, stock, category, barcode, low_stock_threshold, image_url) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (name, price, stock, category, barcode, low_stock_threshold, image_url)
+                )
+            new_id = cursor.lastrowid
+            
+            if image_url and image_url.startswith('data:'):
+                try:
+                    is_vercel = os.environ.get('VERCEL') or os.environ.get('AWS_LAMBDA_FUNCTION_NAME')
+                    if not is_vercel:
+                        os.makedirs(PRODUCT_UPLOAD_DIR, exist_ok=True)
+                        import re as _re
+                        import base64 as _base64
+                        m = _re.match(r'data:image/(png|jpeg|jpg|gif|webp);base64,(.*)', image_url, _re.S | _re.I)
+                        if m:
+                            ext = ('jpg' if m.group(1).lower() == 'jpeg' else m.group(1).lower())
+                            fname = f"product_{new_id}_{int(datetime.datetime.utcnow().timestamp())}.{ext}"
+                            path = os.path.join(PRODUCT_UPLOAD_DIR, fname)
+                            with open(path, 'wb') as fh:
+                                fh.write(_base64.b64decode(m.group(2)))
+                            local_url = f"/uploads/products/{fname}"
+                            conn.execute("UPDATE products SET image_url = ? WHERE id = ?", (local_url, new_id))
+                            image_url = local_url
+                except Exception as e:
+                    print(f"[Product Create] Local data URL save failed: {e}")
         return jsonify({"message": "success", "id": new_id, "image_url": image_url})
     except sqlite3.IntegrityError as e:
         err = str(e)
@@ -1349,7 +1371,7 @@ def get_brand_logo():
 @role_required(['cashier', 'admin', 'super_admin'])
 @sync_db
 def create_sale():
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     items = data.get('items') # List of {productId, quantity, price}
     payment_method = data.get('payment_method') or data.get('paymentMethod')
     payment_reference = data.get('payment_reference') or data.get('paymentReference')
@@ -1382,8 +1404,6 @@ def create_sale():
 
     conn = get_db_connection()
     try:
-        conn.execute("BEGIN TRANSACTION")
-        
         subtotal = 0
         for item in items:
             subtotal += float(item['price']) * int(item['quantity'])
@@ -1391,40 +1411,40 @@ def create_sale():
         total = subtotal
         cashier = request.current_user['username']
 
-        cursor = conn.cursor()
-        cols = [row['name'] for row in conn.execute("PRAGMA table_info(sales)").fetchall()]
-        if 'items' in cols:
-            cursor.execute(
-                "INSERT INTO sales (total, subtotal, vat, cashier, payment_method, payment_reference, items) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (total, subtotal, vat, cashier, payment_method, payment_reference, json.dumps(items))
-            )
-        else:
-            cursor.execute(
-                "INSERT INTO sales (total, subtotal, vat, cashier, payment_method, payment_reference) VALUES (?, ?, ?, ?, ?, ?)",
-                (total, subtotal, vat, cashier, payment_method, payment_reference)
-            )
-        sale_id = cursor.lastrowid
-        
-        for item in items:
-            product_id = item['productId']
-            quantity = item['quantity']
-            price = item['price']
+        with conn:
+            cursor = conn.cursor()
+            cols = [row['name'] for row in conn.execute("PRAGMA table_info(sales)").fetchall()]
+            if 'items' in cols:
+                cursor.execute(
+                    "INSERT INTO sales (total, subtotal, vat, cashier, payment_method, payment_reference, items) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (total, subtotal, vat, cashier, payment_method, payment_reference, json.dumps(items))
+                )
+            else:
+                cursor.execute(
+                    "INSERT INTO sales (total, subtotal, vat, cashier, payment_method, payment_reference) VALUES (?, ?, ?, ?, ?, ?)",
+                    (total, subtotal, vat, cashier, payment_method, payment_reference)
+                )
+            sale_id = cursor.lastrowid
             
-            cur = conn.execute("SELECT id, name, stock, min_price FROM products WHERE id = ?", (product_id,)).fetchone()
-            if not cur:
-                raise Exception(f"Product not found (id={product_id}). Try refreshing the page and re-adding the item.")
-            product_name = cur['name']
-            if cur['min_price'] is not None and float(price) < float(cur['min_price']):
-                raise Exception(f"Price below minimum allowed for {product_name}")
-            if cur['stock'] < quantity:
-                raise Exception(f"Insufficient stock for {product_name} (have {cur['stock']}, need {quantity})")
+            for item in items:
+                product_id = item['productId']
+                quantity = item['quantity']
+                price = item['price']
+                
+                cur = conn.execute("SELECT id, name, stock, min_price FROM products WHERE id = ?", (product_id,)).fetchone()
+                if not cur:
+                    raise Exception(f"Product not found (id={product_id}). Try refreshing the page and re-adding the item.")
+                product_name = cur['name']
+                if cur['min_price'] is not None and float(price) < float(cur['min_price']):
+                    raise Exception(f"Price below minimum allowed for {product_name}")
+                if cur['stock'] < quantity:
+                    raise Exception(f"Insufficient stock for {product_name} (have {cur['stock']}, need {quantity})")
+                
+                conn.execute("UPDATE products SET stock = stock - ? WHERE id = ?", (quantity, product_id))
+                
+                conn.execute("INSERT INTO sale_items (sale_id, product_id, quantity, price) VALUES (?, ?, ?, ?)", 
+                             (sale_id, product_id, quantity, price))
             
-            conn.execute("UPDATE products SET stock = stock - ? WHERE id = ?", (quantity, product_id))
-            
-            conn.execute("INSERT INTO sale_items (sale_id, product_id, quantity, price) VALUES (?, ?, ?, ?)", 
-                         (sale_id, product_id, quantity, price))
-        
-        conn.commit()
         return jsonify({"message": "success", "saleId": sale_id})
         
     except Exception as e:
@@ -1443,7 +1463,7 @@ def get_sale(sale_id):
         if not sale:
             return jsonify({"error": "Sale not found"}), 404
         items = conn.execute("""
-            SELECT si.product_id, si.quantity, si.price, COALESCE(p.name, '') as name
+            SELECT si.product_id, si.quantity, si.price, COALESCE(p.name, 'Unknown Product') as name
             FROM sale_items si
             LEFT JOIN products p ON si.product_id = p.id
             WHERE si.sale_id = ?

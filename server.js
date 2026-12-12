@@ -65,11 +65,12 @@ function saveProductImageFile(id, source) {
     }
 }
 
-const db = new sqlite3.Database('./pos.db', (err) => {
+const dbPath = path.join(__dirname, 'backend', 'pos.db');
+const db = new sqlite3.Database(dbPath, (err) => {
     if (err) {
         console.error('Error opening database', err.message);
     } else {
-        console.log('Connected to the SQLite database.');
+        console.log('Connected to the SQLite database at:', dbPath);
         initDb();
     }
 });
