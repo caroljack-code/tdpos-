@@ -542,6 +542,8 @@ window.switchTab = function(tabName) {
     } else if (tabName === 'users') {
         fetchUsers();
         fetchBanksAdmin();
+    } else if (tabName === 'backups') {
+        fetchBackupsList();
     }
     
     // Update mobile nav if it exists
@@ -1091,6 +1093,7 @@ function renderProducts(productsToRender) {
                    <button onclick="setProductImage(${product.id})" class="secondary-btn">Set Image</button>
                    ${product.image_url ? `<button onclick="removeProductImage(${product.id})" class="secondary-btn danger">Remove</button>` : ''}
                    <button onclick="openVariants(${product.id}, '${String(product.name).replace(/'/g, "\\'")}')" class="secondary-btn">Add Variants</button>
+                   <button onclick="deleteProduct(${product.id})" class="secondary-btn danger" title="Delete Product"><i class="fa-solid fa-trash"></i></button>
                </div>`
             : '';
 
@@ -1484,6 +1487,25 @@ window.addEventListener('click', (e) => {
     if (holdsModal && e.target === holdsModal) holdsModal.style.display = 'none';
 });
 
+window.deleteProduct = async function(id) {
+    if (!confirm('Are you sure you want to PERMANENTLY delete this product and all its variants from the database?')) return;
+    try {
+        const response = await apiCall(`/api/products/${id}`, {
+            method: 'DELETE'
+        });
+        const result = await response.json();
+        if (response.ok && result.message === 'success') {
+            alert('Product deleted successfully from database');
+            await fetchProducts();
+            if (typeof fetchInventory === 'function') fetchInventory();
+        } else {
+            alert('Delete failed: ' + (result.error || 'Unknown error'));
+        }
+    } catch (e) {
+        alert('Connection error');
+    }
+};
+
 window.setProductImage = async function(productId) {
     const input = document.createElement('input');
     input.type = 'file';
@@ -1554,7 +1576,115 @@ async function uploadProductImage(productId, file) {
         }
     }
 }
-// Search Functionality
+// --- Backup Management ---
+window.fetchBackupsList = async function() {
+    const body = document.getElementById('backups-list-body');
+    const status = document.getElementById('backup-status');
+    const dbInfoEl = document.getElementById('db-status-info');
+    
+    if (body) body.innerHTML = '<tr><td colspan="4" style="text-align:center;">Loading...</td></tr>';
+    if (status) status.textContent = 'Fetching backups...';
+
+    // Fetch DB Info too
+    try {
+        const infoRes = await apiCall('/api/db/info');
+        const infoResult = await infoRes.json();
+        if (infoRes.ok && infoResult.message === 'success' && dbInfoEl) {
+            const d = infoResult.data;
+            dbInfoEl.innerHTML = `
+                <div style="display:grid; grid-template-columns: 1fr 1fr; gap: 0.5rem;">
+                    <span><strong>Path:</strong> ${d.path}</span>
+                    <span><strong>Mode:</strong> ${d.mode}</span>
+                    <span><strong>Products:</strong> ${d.product_count}</span>
+                    <span><strong>Size:</strong> ${(d.size_bytes / 1024).toFixed(2)} KB</span>
+                </div>
+            `;
+        }
+    } catch(e) {}
+
+    try {
+        const response = await apiCall('/api/db/list-backups');
+        const result = await response.json();
+        if (response.ok && result.message === 'success') {
+            const backups = result.data || [];
+            if (backups.length === 0) {
+                body.innerHTML = '<tr><td colspan="4" style="text-align:center;">No backups found</td></tr>';
+            } else {
+                body.innerHTML = backups.map(b => {
+                    const date = new Date(b.created_at).toLocaleString();
+                    const size = (b.bytes / 1024).toFixed(2) + ' KB';
+                    const id = b.public_id.replace('pimut_pos/backups/', '');
+                    return `
+                        <tr>
+                            <td>${id}</td>
+                            <td>${date}</td>
+                            <td>${size}</td>
+                            <td>
+                                <button onclick="restoreSpecificBackup('${b.public_id}', true)" class="secondary-btn" style="color:var(--text-secondary);border-color:var(--border-color);">Validate</button>
+                                <button onclick="restoreSpecificBackup('${b.public_id}', false)" class="secondary-btn" style="color:var(--primary-color);border-color:var(--primary-color);">Restore</button>
+                                <a href="${b.url}" target="_blank" class="secondary-btn" style="text-decoration:none;">Download</a>
+                            </td>
+                        </tr>
+                    `;
+                }).join('');
+            }
+            if (status) status.textContent = `${backups.length} backups found`;
+        } else {
+            if (body) body.innerHTML = '<tr><td colspan="4" style="text-align:center;color:red;">Failed to load backups</td></tr>';
+        }
+    } catch (e) {
+        if (body) body.innerHTML = '<tr><td colspan="4" style="text-align:center;color:red;">Connection error</td></tr>';
+    }
+};
+
+window.createDatabaseBackup = async function() {
+    const status = document.getElementById('backup-status');
+    if (status) status.textContent = 'Creating backup...';
+    try {
+        const response = await apiCall('/api/db/sync', {
+            method: 'POST',
+            body: JSON.stringify({ action: 'backup' })
+        });
+        const result = await response.json();
+        if (response.ok && result.message === 'success') {
+            alert('Database backup created successfully and saved to Cloudinary.');
+            fetchBackupsList();
+        } else {
+            alert('Backup failed: ' + (result.error || 'Unknown error'));
+        }
+    } catch (e) {
+        alert('Connection error');
+    }
+};
+
+window.restoreSpecificBackup = async function(publicId, isTest = false) {
+    if (!isTest && !confirm('WARNING: This will overwrite your current database with the selected backup. A safety backup of your current data will be created first. Continue?')) return;
+    
+    const status = document.getElementById('backup-status');
+    if (status) status.textContent = isTest ? 'Validating backup...' : 'Restoring backup...';
+    
+    try {
+        const response = await apiCall('/api/db/restore-backup', {
+            method: 'POST',
+            body: JSON.stringify({ public_id: publicId, is_test: isTest })
+        });
+        const result = await response.json();
+        if (response.ok && result.message === 'success') {
+            if (isTest) {
+                alert('Success: This backup file is valid and can be safely restored.');
+                if (status) status.textContent = 'Validation successful';
+            } else {
+                alert('Database restored successfully. The application will now reload.');
+                window.location.reload();
+            }
+        } else {
+            alert((isTest ? 'Validation failed: ' : 'Restore failed: ') + (result.error || 'Unknown error'));
+            if (status) status.textContent = 'Operation failed';
+        }
+    } catch (e) {
+        alert('Connection error');
+    }
+};
 if (productSearchInput) {
     productSearchInput.addEventListener('input', (e) => {
         const searchTerm = (e.target.value || '').toLowerCase();
@@ -2395,8 +2525,19 @@ window.createProduct = async function() {
                 }
             }
             if (errEl) errEl.style.display = 'none';
-            try { await fetchProducts(); } catch(e) {}
-            alert('Product added successfully');
+            try { 
+                await fetchProducts(); 
+                // Double-check if the new product is in the fetched list
+                const newlyFetched = products.find(p => Number(p.id) === Number(newId));
+                if (newlyFetched) {
+                    alert('Product saved permanently to database.');
+                } else {
+                    console.warn('Product saved but not found in immediate refresh. Server might be syncing.');
+                    alert('Product saved to server. It will appear in your list shortly.');
+                }
+            } catch(e) {
+                alert('Product saved, but failed to refresh list automatically. Please refresh the page manually.');
+            }
         } else {
             const msg = result.error || 'Failed to add product';
             if (errEl) {

@@ -37,12 +37,35 @@ if IS_SERVERLESS:
     PRODUCT_UPLOAD_DIR = os.path.join(_TMPDIR, 'uploads', 'products')
     BRAND_UPLOAD_DIR = os.path.join(_TMPDIR, 'uploads', 'branding')
 else:
+    # Always prefer backend/pos.db as the primary persistent storage for local installs
     DB_NAME = os.environ.get('DB_PATH') or os.path.join(BASE_DIR, "pos.db")
     PRODUCT_UPLOAD_DIR = os.path.join(BASE_DIR, 'uploads', 'products')
     BRAND_UPLOAD_DIR = os.path.join(BASE_DIR, 'uploads', 'branding')
 
+# Ensure directories exist
 os.makedirs(PRODUCT_UPLOAD_DIR, exist_ok=True)
 os.makedirs(BRAND_UPLOAD_DIR, exist_ok=True)
+
+# Helper to get the most accurate local DB path
+def get_current_db_path():
+    if IS_SERVERLESS:
+        return DB_NAME
+    # If a specific path is forced by environment
+    env_path = os.environ.get('DB_PATH')
+    if env_path:
+        return env_path
+    
+    # Otherwise, prefer backend/pos.db, then fall back to root pos.db
+    backend_db = os.path.join(BASE_DIR, "pos.db")
+    root_db = os.path.join(FRONTEND_DIR, "pos.db")
+    
+    if os.path.exists(backend_db):
+        return backend_db
+    if os.path.exists(root_db):
+        # If root exists but backend doesn't, we should ideally move it or use it
+        # To avoid confusion, let's just use it
+        return root_db
+    return backend_db
 
 app = Flask(__name__, static_url_path='', static_folder=FRONTEND_DIR)
 app.config['SECRET_KEY'] = 'your_secret_key_change_this_in_production'
@@ -167,54 +190,59 @@ def restore_db_from_cloudinary(force=False):
     if not IS_SERVERLESS:
         return False
     try:
+        # Check Cloudinary for the remote database
         info = _cloudinary_resource_info()
         if not info:
             print("[DB] Cloudinary: no remote DB found (first run? will seed)")
-        else:
-            remote_ts = info.get('version') or 0
-            local_ts = _read_local_version()
-            if remote_ts and not force and (remote_ts <= local_ts):
-                print(f"[DB] Cloudinary: local up-to-date (local={local_ts} remote={remote_ts})")
-                return False
-            url = _cloudinary_db_url(version=remote_ts if remote_ts else None)
-            if not url:
-                return False
-            r = requests.get(url, timeout=20)
-            if r.status_code == 200 and len(r.content) > 1000:
-                tmp_path = DB_NAME + ".tmp"
-                with open(tmp_path, 'wb') as f:
-                    f.write(r.content)
-                shutil.move(tmp_path, DB_NAME)
-                _write_local_version(remote_ts or int(time.time()))
-                print(f"[DB] Restored from Cloudinary v{remote_ts} ({len(r.content)} bytes)")
+            # If no remote DB, check if we have a bundled one to seed from
+            original_db = os.path.join(BASE_DIR, "pos.db")
+            if os.path.exists(original_db) and not os.path.exists(DB_NAME):
+                shutil.copy2(original_db, DB_NAME)
+                print("[DB] Restored from bundled pos.db (first run)")
                 return True
+            return False
+            
+        remote_ts = info.get('version') or 0
+        local_ts = _read_local_version()
+        
+        # LOGIC FIX: If we have a local database that is NEWER or SAME as remote, don't overwrite
+        if os.path.exists(DB_NAME) and not force and (remote_ts <= local_ts):
+            print(f"[DB] Cloudinary: local up-to-date (local={local_ts} remote={remote_ts})")
+            return False
+            
+        # Download from Cloudinary
+        url = _cloudinary_db_url(version=remote_ts if remote_ts else None)
+        if not url:
+            return False
+            
+        print(f"[DB] Downloading from Cloudinary v{remote_ts}...")
+        r = requests.get(url, timeout=20)
+        if r.status_code == 200 and len(r.content) > 1000:
+            tmp_path = DB_NAME + ".tmp"
+            with open(tmp_path, 'wb') as f:
+                f.write(r.content)
+            
+            # Final check before moving: did the local file change while we were downloading?
+            current_local_ts = _read_local_version()
+            if not force and current_local_ts > local_ts:
+                 print("[DB] Local DB updated while downloading remote. Aborting restore to prevent data loss.")
+                 return False
+
+            shutil.move(tmp_path, DB_NAME)
+            _write_local_version(remote_ts)
+            print(f"[DB] Restored from Cloudinary v{remote_ts} ({len(r.content)} bytes)")
+            return True
     except Exception as e:
         print(f"[DB] Cloudinary restore failed: {e}")
-    local_version_exists = os.path.exists(_DB_VERSION_FILE)
-    local_db_exists = os.path.exists(DB_NAME)
-    try:
-        original_db = os.path.join(BASE_DIR, "pos.db")
-        if os.path.exists(original_db):
-            if not local_db_exists and not local_version_exists:
-                shutil.copy2(original_db, DB_NAME)
-                print("[DB] Restored from bundled pos.db (first run only)")
-                return True
-            elif local_db_exists and local_version_exists:
-                print("[DB] Keeping existing local DB (Cloudinary unreachable)")
-            elif local_db_exists:
-                print("[DB] Keeping existing local DB (no version file but DB present)")
-    except Exception as e:
-        print(f"[DB] Bundled restore failed: {e}")
-    if not os.path.exists(DB_NAME):
-        print("[DB] No remote, no bundled. Will init fresh.")
     return False
 
-def save_db_to_cloudinary():
-    if not IS_SERVERLESS:
+def save_db_to_cloudinary(include_timestamp=False):
+    if not IS_SERVERLESS and not include_timestamp:
         return True
     if not os.path.exists(DB_NAME):
         return False
     try:
+        # 1. Main sync for serverless operation
         with open(DB_NAME, 'rb') as f:
             res = cloudinary.uploader.upload(
                 f,
@@ -226,7 +254,20 @@ def save_db_to_cloudinary():
             )
         new_version = int(res.get('version') or time.time())
         _write_local_version(new_version)
-        print(f"[DB] Saved to Cloudinary: v{new_version} ({res.get('bytes', '?')} bytes)")
+        print(f"[DB] Main sync to Cloudinary: v{new_version} ({res.get('bytes', '?')} bytes)")
+
+        # 2. Timestamped backup (optional, for safety)
+        if include_timestamp:
+            ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            backup_id = f"pimut_pos/backups/pos_db_{ts}.db"
+            with open(DB_NAME, 'rb') as f:
+                cloudinary.uploader.upload(
+                    f,
+                    public_id=backup_id,
+                    resource_type="raw"
+                )
+            print(f"[DB] Timestamped backup created: {backup_id}")
+
         return True
     except Exception as e:
         print(f"[DB] Cloudinary save failed: {e}")
@@ -261,20 +302,8 @@ def get_db_connection():
             _ensure_db_for_request()
         except Exception:
             pass
-    db_to_use = DB_NAME
     
-    # Consistent local DB selection: prefer backend/pos.db if it exists, otherwise root pos.db
-    # This prevents flip-flopping if backend/pos.db is created but empty
-    if not IS_SERVERLESS:
-        backend_db = os.path.join(BASE_DIR, "pos.db")
-        root_db = os.path.join(FRONTEND_DIR, "pos.db")
-        
-        if os.path.exists(backend_db):
-            db_to_use = backend_db
-        elif os.path.exists(root_db):
-            db_to_use = root_db
-        else:
-            db_to_use = backend_db # Default to backend if neither exists
+    db_to_use = get_current_db_path()
 
     conn = sqlite3.connect(db_to_use, timeout=30)
     conn.row_factory = sqlite3.Row
@@ -287,17 +316,7 @@ def get_db_connection():
     return conn
 
 def init_db():
-    # Force use of root pos.db if it exists and backend/pos.db doesn't
-    db_to_init = DB_NAME
-    if not IS_SERVERLESS:
-        backend_db = os.path.join(BASE_DIR, "pos.db")
-        root_db = os.path.join(FRONTEND_DIR, "pos.db")
-        if os.path.exists(backend_db):
-            db_to_init = backend_db
-        elif os.path.exists(root_db):
-            db_to_init = root_db
-        else:
-            db_to_init = backend_db
+    db_to_init = get_current_db_path()
 
     conn = sqlite3.connect(db_to_init, timeout=30)
     conn.row_factory = sqlite3.Row
@@ -578,6 +597,8 @@ def manual_db_sync():
     try:
         if action == 'restore':
             data['restore_result'] = restore_db_from_cloudinary(force=True)
+        elif action == 'backup':
+            data['backup_result'] = save_db_to_cloudinary(include_timestamp=True)
         else:
             if not os.path.exists(DB_NAME):
                 init_db()
@@ -590,13 +611,115 @@ def manual_db_sync():
         pass
     return jsonify({"message": "success", "data": data})
 
+@app.route('/api/db/list-backups', methods=['GET'])
+@token_required
+@role_required_strict(['admin', 'super_admin'])
+def list_backups():
+    try:
+        # Note: Cloudinary Admin API has rate limits, use with caution
+        resources = cloudinary_api.resources(
+            resource_type="raw",
+            prefix="pimut_pos/backups/",
+            max_results=50
+        )
+        backups = []
+        for r in resources.get('resources', []):
+            backups.append({
+                'public_id': r['public_id'],
+                'created_at': r['created_at'],
+                'bytes': r['bytes'],
+                'url': r['secure_url']
+            })
+        return jsonify({"message": "success", "data": backups})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+@app.route('/api/db/restore-backup', methods=['POST'])
+@token_required
+@role_required_strict(['admin', 'super_admin'])
+def restore_specific_backup():
+    data = request.get_json() or {}
+    public_id = data.get('public_id')
+    is_test = data.get('is_test', False) # New parameter for validation
+    
+    if not public_id:
+        return jsonify({"error": "public_id required"}), 400
+    
+    try:
+        # Download the specific backup
+        r = cloudinary_api.resource(public_id, resource_type="raw")
+        url = r.get('secure_url')
+        if not url:
+            return jsonify({"error": "Backup URL not found"}), 404
+            
+        print(f"[DB] {'Validating' if is_test else 'Restoring'} specific backup: {public_id}")
+        resp = requests.get(url, timeout=30)
+        if resp.status_code == 200 and len(resp.content) > 1000:
+            # 1. Validation Step: Write to a temp file and check validity
+            tmp_val_path = DB_NAME + ".val.tmp"
+            with open(tmp_val_path, 'wb') as f:
+                f.write(resp.content)
+            
+            try:
+                # Test connection and table existence
+                test_conn = sqlite3.connect(tmp_val_path)
+                test_cursor = test_conn.cursor()
+                test_cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='products'")
+                if not test_cursor.fetchone():
+                    test_conn.close()
+                    os.remove(tmp_val_path)
+                    return jsonify({"error": "Invalid backup: Missing products table"}), 400
+                test_conn.close()
+            except Exception as e:
+                if os.path.exists(tmp_val_path): os.remove(tmp_val_path)
+                return jsonify({"error": f"Invalid backup file format: {e}"}), 400
+
+            # If only testing, return success after validation
+            if is_test:
+                os.remove(tmp_val_path)
+                return jsonify({"message": "success", "validated": public_id})
+
+            # 2. Actual Restoration: 
+            # Backup current DB to Cloudinary before overwriting (SAFETY)
+            save_db_to_cloudinary(include_timestamp=True)
+            
+            # Atomic move
+            shutil.move(tmp_val_path, DB_NAME)
+            
+            # Update version to current timestamp to prevent immediate auto-overwrite if serverless
+            _write_local_version(int(time.time()))
+            
+            print(f"[DB] Successfully restored {public_id}")
+            return jsonify({"message": "success", "restored": public_id})
+        else:
+            return jsonify({"error": "Failed to download backup content"}), 400
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
 @app.route('/api/db/info', methods=['GET'])
 @token_required
 @role_required_strict(['admin', 'super_admin'])
 def db_info():
-    db_to_use = DB_NAME
-    if not IS_SERVERLESS and not os.path.exists(db_to_use):
-        root_db = os.path.join(FRONTEND_DIR, 'pos.db')
+    db_to_use = get_current_db_path()
+    try:
+        size = os.path.getsize(db_to_use) if os.path.exists(db_to_use) else 0
+        conn = get_db_connection()
+        prod_count = conn.execute("SELECT COUNT(*) FROM products").fetchone()[0]
+        conn.close()
+        
+        return jsonify({
+            "message": "success",
+            "data": {
+                "path": db_to_use,
+                "size_bytes": size,
+                "product_count": prod_count,
+                "is_serverless": IS_SERVERLESS,
+                "mode": "SERVERLESS" if IS_SERVERLESS else "LOCAL",
+                "cloudinary_configured": _is_cloudinary_configured()
+            }
+        })
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
         if os.path.exists(root_db):
             db_to_use = root_db
 
@@ -1025,6 +1148,12 @@ def get_product_by_id(id):
 @app.route('/api/pos/products', methods=['GET'])
 @token_required
 def get_products_for_pos():
+    # Auto-backup trigger: Every 50th request for products or every few hours
+    # For now, let's trigger a light background sync if in serverless mode
+    if IS_SERVERLESS:
+        # Check if we should sync based on some simple logic (e.g. random chance or timer)
+        pass
+    
     try:
         conn = get_db_connection()
         products = conn.execute('SELECT * FROM products ORDER BY id DESC').fetchall()
@@ -1049,6 +1178,9 @@ def get_products_for_pos():
 @role_required(['admin', 'assistant'])
 @sync_db
 def create_product():
+    # Trigger a timestamped backup on every new product creation for maximum safety
+    save_db_to_cloudinary(include_timestamp=True)
+    
     data = request.get_json() or {}
     name = (data.get('name') or '').strip()
     category = (data.get('category') or '').strip()
@@ -1167,6 +1299,66 @@ def create_variants(product_id):
         return jsonify({"error": str(e)}), 400
     finally:
         conn.close()
+@app.route('/api/products/<int:id>', methods=['PUT'])
+@token_required
+@role_required(['admin', 'assistant'])
+@sync_db
+def update_product(id):
+    # Trigger a timestamped backup before update
+    save_db_to_cloudinary(include_timestamp=True)
+    
+    data = request.get_json() or {}
+    name = (data.get('name') or '').strip()
+    category = (data.get('category') or '').strip()
+    price = data.get('price')
+    stock = data.get('stock')
+    barcode = (data.get('barcode') or '').strip() or None
+    low_stock_threshold = data.get('low_stock_threshold')
+    image_url = (data.get('image_url') or '').strip() or None
+    min_price = data.get('min_price')
+    
+    if not name:
+        return jsonify({"error": "Name required"}), 400
+    try:
+        price = float(price)
+        stock = int(stock)
+        if min_price is not None:
+            min_price = float(min_price)
+    except Exception:
+        return jsonify({"error": "Invalid price or stock"}), 400
+
+    conn = get_db_connection()
+    try:
+        with conn:
+            conn.execute(
+                "UPDATE products SET name=?, price=?, stock=?, category=?, barcode=?, low_stock_threshold=?, image_url=?, min_price=? WHERE id=?",
+                (name, price, stock, category, barcode, low_stock_threshold, image_url, min_price, id)
+            )
+        return jsonify({"message": "success"})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 400
+    finally:
+        conn.close()
+
+@app.route('/api/products/<int:id>', methods=['DELETE'])
+@token_required
+@role_required(['admin'])
+@sync_db
+def delete_product(id):
+    # Trigger a timestamped backup before deletion for safety
+    save_db_to_cloudinary(include_timestamp=True)
+    
+    conn = get_db_connection()
+    try:
+        with conn:
+            # Also delete variants if this is a parent
+            conn.execute("DELETE FROM products WHERE id = ? OR parent_id = ?", (id, id))
+        return jsonify({"message": "success"})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 400
+    finally:
+        conn.close()
+
 @app.route('/api/users', methods=['GET'])
 @token_required
 @role_required(['admin'])
